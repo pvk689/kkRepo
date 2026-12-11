@@ -919,7 +919,7 @@ window.kkrepoI18n?.registerDictionary("ja", {
     "Connection failed": "接続に失敗しました",
     "Via proxy": "プロキシ経由",
     "Private Go modules": "プライベート Go モジュール",
-    "go or git is missing on this server: private module fetching is disabled.": "このサーバーに go または git がありません: プライベートモジュールの取得は無効です。",
+    "git is missing on this server: private module fetching is disabled.": "このサーバーに git がありません: プライベートモジュールの取得は無効です。",
     "Enable private module fetching for this repository": "このリポジトリでプライベートモジュールの取得を有効にする",
     "Module patterns (one per line, e.g. git.example.com/*)": "モジュールパターン (1 行に 1 つ、例: git.example.com/*)",
     "SSH private key": "SSH 秘密鍵",

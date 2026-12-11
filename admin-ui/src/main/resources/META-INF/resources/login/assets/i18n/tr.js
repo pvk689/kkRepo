@@ -919,7 +919,7 @@ window.kkrepoI18n?.registerDictionary("tr", {
     "Connection failed": "Bağlantı başarısız",
     "Via proxy": "Proxy üzerinden",
     "Private Go modules": "Özel Go modülleri",
-    "go or git is missing on this server: private module fetching is disabled.": "Bu sunucuda go veya git yok: özel modül indirme devre dışı.",
+    "git is missing on this server: private module fetching is disabled.": "Bu sunucuda git yok: özel modül indirme devre dışı.",
     "Enable private module fetching for this repository": "Bu depo için özel modül indirmeyi etkinleştir",
     "Module patterns (one per line, e.g. git.example.com/*)": "Modül kalıpları (satır başına bir tane, ör. git.example.com/*)",
     "SSH private key": "SSH özel anahtarı",

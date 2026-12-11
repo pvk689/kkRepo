@@ -1,26 +1,31 @@
 package com.github.klboke.kkrepo.server.goartifact;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import com.github.klboke.kkrepo.cache.LocalCache;
+import com.github.klboke.kkrepo.cache.LocalCacheFactory;
 import com.github.klboke.kkrepo.persistence.jdbc.api.GoPrivateModuleDao;
 import com.github.klboke.kkrepo.protocol.goartifact.GoVersions;
 import com.github.klboke.kkrepo.server.coordination.FencedLeaseManager;
+import com.google.common.util.concurrent.Striped;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import java.io.ByteArrayInputStream;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.ProxySelector;
+import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.attribute.FileTime;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.EnumMap;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -28,6 +33,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.Lock;
 import java.util.function.BooleanSupplier;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -39,9 +45,13 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 /**
- * Serves Go modules that live in private git hosts: runs {@code go mod download} with the SSH key or
- * HTTPS token stored per repository, so clients keep using one GOPROXY and need no GOPRIVATE.
- * Read access follows the repository's normal privileges.
+ * Serves Go modules that live in private git hosts: fetches them with git using the SSH key or
+ * HTTPS token stored per repository and builds .info/.mod/.zip the way the go command does, so
+ * clients keep using one GOPROXY and need no GOPRIVATE. Read access follows the repository's
+ * normal privileges.
+ *
+ * <p>Multi-replica: one fetch per module version across replicas (database lease); the bare git
+ * repositories under the temp dir and the repo-root cache are node-local, rebuildable caches.
  */
 @Service
 public class GoPrivateModuleService {
@@ -62,43 +72,45 @@ public class GoPrivateModuleService {
 
   public record TestResult(boolean ok, long durationMs, List<String> versions, String message) {}
 
-  private static final ObjectMapper JSON = new ObjectMapper();
-  private static final Pattern NOT_FOUND = Pattern.compile(
-      "(?i)(not found|could not be found|unknown revision|no matching versions|invalid version|repository .* not found|does not exist)");
   private static final Pattern HTTP_DENIED = Pattern.compile("(?<![.\\w])(401|403)(?![.\\w])");
   private static final long MEMORY_LIMIT = 1_048_576;
+  private static final Duration GIT_CACHE_IDLE = Duration.ofDays(7);
+  private static final long SWEEP_INTERVAL_NANOS = TimeUnit.MINUTES.toNanos(10);
 
   private final GoPrivateModuleDao dao;
   private final Semaphore slots;
   private final long timeoutSeconds;
-  private final String goBinary;
   private final String tempDir;
   private final long maxModuleBytes;
   private final long minFreeBytes;
   private final MeterRegistry meters;
   private final FencedLeaseManager leases;
+  private final LocalCache<String, GoImportDiscovery.RepoRoot> roots = LocalCacheFactory.standard()
+      .<String, GoImportDiscovery.RepoRoot>builder("go-private-repo-roots")
+      .maximumSize(10_000)
+      .expireAfterWrite(Duration.ofHours(1))
+      .build();
+  private final Striped<Lock> repoLocks = Striped.lock(64);
+  private volatile HttpClient goGetClient = GoImportDiscovery.newClient(null);
+  private volatile String goGetScheme = "https";
   private volatile Boolean available;
   private volatile Boolean sshAvailable;
-
-  public GoPrivateModuleService(GoPrivateModuleDao dao, int maxConcurrent, long timeoutSeconds, String goBinary) {
-    this(dao, maxConcurrent, timeoutSeconds, goBinary, "", 500L << 20, 0, (MeterRegistry) null);
-  }
+  private volatile long lastSweep = System.nanoTime() - SWEEP_INTERVAL_NANOS;
 
   @Autowired
   public GoPrivateModuleService(
       GoPrivateModuleDao dao,
       @Value("${kkrepo.go.private.max-concurrent:16}") int maxConcurrent,
       @Value("${kkrepo.go.private.timeout-seconds:300}") long timeoutSeconds,
-      @Value("${kkrepo.go.private.go-binary:go}") String goBinary,
       @Value("${kkrepo.go.private.temp-dir:}") String tempDir,
       @Value("${kkrepo.go.private.max-module-bytes:524288000}") long maxModuleBytes,
       @Value("${kkrepo.go.private.min-free-bytes:1073741824}") long minFreeBytes,
       ObjectProvider<MeterRegistry> meters) {
-    this(dao, maxConcurrent, timeoutSeconds, goBinary, tempDir, maxModuleBytes, minFreeBytes,
+    this(dao, maxConcurrent, timeoutSeconds, tempDir, maxModuleBytes, minFreeBytes,
         meters == null ? null : meters.getIfAvailable());
   }
 
-  GoPrivateModuleService(GoPrivateModuleDao dao, int maxConcurrent, long timeoutSeconds, String goBinary,
+  GoPrivateModuleService(GoPrivateModuleDao dao, int maxConcurrent, long timeoutSeconds,
       String tempDir, long maxModuleBytes, long minFreeBytes, MeterRegistry meters) {
     this.dao = dao;
     // One fetch per module version across replicas.
@@ -123,18 +135,17 @@ public class GoPrivateModuleService {
         key -> new IllegalStateException("Another replica is fetching this module: " + key));
     this.slots = new Semaphore(Math.max(1, maxConcurrent));
     this.timeoutSeconds = timeoutSeconds;
-    this.goBinary = goBinary;
     this.tempDir = tempDir == null ? "" : tempDir.trim();
     this.maxModuleBytes = maxModuleBytes;
     this.minFreeBytes = minFreeBytes;
     this.meters = meters;
   }
 
-  /** True when the go and git binaries can run; checked once. */
+  /** True when the git binary can run; checked once. */
   public boolean available() {
     Boolean current = available;
     if (current == null) {
-      current = probe(goBinary, "version") && probe("git", "--version");
+      current = probe("git", "--version");
       available = current;
     }
     return current;
@@ -222,13 +233,13 @@ public class GoPrivateModuleService {
         () -> fetchLocked(repositoryId, path));
   }
 
-  /** Files of one {@code go mod download}; valid until the handler returns. */
+  /** The .info, .mod and .zip of one version; valid until the handler returns. */
   public interface VersionHandler<T> {
     T handle(Map<GoAssetKind, Path> files) throws IOException;
   }
 
   /**
-   * Downloads module@version once and hands its .info, .mod and .zip to {@code handler}, so one git
+   * Fetches module@version once and hands its .info, .mod and .zip to {@code handler}, so one git
    * fetch fills the cache for all three. The lease is per version: parallel requests for the
    * three files of a version wait for the first one, then find their file cached.
    */
@@ -258,6 +269,7 @@ public class GoPrivateModuleService {
       }
     } catch (NotFound e) {
       outcome = "not_found";
+      log.info("Private Go module not found: repository={} path={} reason={}", repositoryId, path.path(), e.getMessage());
       throw e;
     } catch (IOException | RuntimeException e) {
       if (!(e instanceof AlreadyCached)) {
@@ -271,7 +283,7 @@ public class GoPrivateModuleService {
           repositoryId, path.path(), path.kind(), outcome, nanos / 1_000_000);
       if (meters != null) {
         Timer.builder("kkrepo_go_private_fetch")
-            .description("Private Go module fetches run with go mod download")
+            .description("Private Go module fetches from git")
             .tag("kind", path.kind().name().toLowerCase())
             .tag("outcome", outcome)
             .register(meters)
@@ -280,41 +292,55 @@ public class GoPrivateModuleService {
     }
   }
 
-  private <T> T downloadVersion(long repositoryId, GoPath path, VersionHandler<T> handler)
+  private interface Work<T> {
+    T run(GoGitModuleSource source, Path dir) throws IOException;
+  }
+
+  /** Runs {@code work} with a fresh temp dir holding the credentials; the dir is removed afterwards unless kept. */
+  private <T> T withSource(long scope, GoPrivateModuleDao.Config config, String module, Work<T> work)
       throws IOException {
-    GoPrivateModuleDao.Config config = dao.find(repositoryId).orElseThrow(() -> new NotFound(path.path()));
+    boolean acquired = false;
     Path dir = createWorkDir();
     try {
-      Map<GoAssetKind, Path> files = new EnumMap<>(GoAssetKind.class);
-      boolean acquired = false;
-      try {
-        acquired = slots.tryAcquire(timeoutSeconds, TimeUnit.SECONDS);
-        if (!acquired) throw new IOException("Too many concurrent private module fetches");
-        writeConfig(dir, config);
-        JsonNode out = run(dir, config, "mod", "download", "-json", path.module() + "@" + path.version());
-        addFile(files, GoAssetKind.INFO, out.path("Info").asText());
-        addFile(files, GoAssetKind.MODULE, out.path("GoMod").asText());
-        addFile(files, GoAssetKind.PACKAGE, out.path("Zip").asText());
-      } catch (InterruptedException e) {
-        Thread.currentThread().interrupt();
-        throw new IOException("Interrupted", e);
-      } finally {
-        if (acquired) slots.release();
-      }
-      Path zip = files.get(GoAssetKind.PACKAGE);
-      if (zip != null && tooBig(zip)) {
-        if (path.kind() == GoAssetKind.PACKAGE) checkSize(zip);
-        files.remove(GoAssetKind.PACKAGE);
-      }
-      if (!files.containsKey(path.kind())) throw new NotFound(path.path());
-      return handler.handle(files);
+      acquired = slots.tryAcquire(timeoutSeconds, TimeUnit.SECONDS);
+      if (!acquired) throw new IOException("Too many concurrent private module fetches");
+      writeConfig(dir, config);
+      GoGit git = new GoGit(dir, gitEnv(dir, config), timeoutSeconds);
+      GoImportDiscovery discovery = new GoImportDiscovery(goGetClient, goGetScheme,
+          usesSsh(config) ? null : new GoImportDiscovery.Credentials(httpsLogin(config), config.httpsToken().trim(),
+              hosts(config.patterns())));
+      GoGitModuleSource source = new GoGitModuleSource(git, gitCacheRoot(), Long.toString(scope), roots,
+          repoLocks, module, discovery);
+      return work.run(source, dir);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new IOException("Interrupted", e);
     } finally {
+      if (acquired) slots.release();
       deleteQuietly(dir);
     }
   }
 
-  private static void addFile(Map<GoAssetKind, Path> files, GoAssetKind kind, String file) {
-    if (file != null && !file.isBlank() && Files.exists(Paths.get(file))) files.put(kind, Paths.get(file));
+  private <T> T downloadVersion(long repositoryId, GoPath path, VersionHandler<T> handler) throws IOException {
+    GoPrivateModuleDao.Config config = dao.find(repositoryId).orElseThrow(() -> new NotFound(path.path()));
+    return withSource(repositoryId, config, path.module(), (source, dir) -> {
+      Map<GoAssetKind, Path> files = download(source, dir, path);
+      return handler.handle(files);
+    });
+  }
+
+  private Map<GoAssetKind, Path> download(GoGitModuleSource source, Path dir, GoPath path) throws IOException {
+    Path out = Files.createDirectory(dir.resolve("out"));
+    GoGitModuleSource.Files3 got = source.download(path.version(), out);
+    Map<GoAssetKind, Path> files = new EnumMap<>(GoAssetKind.class);
+    files.put(GoAssetKind.INFO, Files.write(out.resolve("v.info"), got.info()));
+    files.put(GoAssetKind.MODULE, Files.write(out.resolve("v.mod"), got.mod()));
+    files.put(GoAssetKind.PACKAGE, got.zip());
+    if (tooBig(got.zip())) {
+      if (path.kind() == GoAssetKind.PACKAGE) checkSize(got.zip());
+      files.remove(GoAssetKind.PACKAGE);
+    }
+    return files;
   }
 
   private boolean tooBig(Path file) throws IOException {
@@ -332,7 +358,11 @@ public class GoPrivateModuleService {
   public TestResult test(GoPrivateModuleDao.Config config, String module) {
     long start = System.nanoTime();
     try {
-      List<String> versions = withWorkDir(config, dir -> listVersions(dir, config, module));
+      // A scope of its own so an unsaved config never reuses another one's repositories.
+      long scope = -1 - Math.abs((long) java.util.Objects.hash(config.repositoryId(), config.sshPrivateKey(),
+          config.httpsToken(), config.gitConfig()));
+      List<String> versions = withSource(scope, config, module,
+          (source, dir) -> GoVersions.listVersions(source.versions()));
       return new TestResult(true, (System.nanoTime() - start) / 1_000_000, versions,
           versions.isEmpty() ? "Connected; the module has no tagged versions" : "Connected");
     } catch (NotFound e) {
@@ -343,31 +373,18 @@ public class GoPrivateModuleService {
     }
   }
 
-  private interface Work<T> {
-    T run(Path dir) throws IOException, InterruptedException;
+  private Path baseDir() {
+    return tempDir.isEmpty() ? Paths.get(System.getProperty("java.io.tmpdir")) : Paths.get(tempDir);
   }
 
-  /** Runs {@code work} in a fresh temp dir holding the credentials; the dir is removed afterwards. */
-  private <T> T withWorkDir(GoPrivateModuleDao.Config config, Work<T> work) throws IOException {
-    boolean acquired = false;
-    Path dir = createWorkDir();
-    try {
-      acquired = slots.tryAcquire(timeoutSeconds, TimeUnit.SECONDS);
-      if (!acquired) throw new IOException("Too many concurrent private module fetches");
-      writeConfig(dir, config);
-      return work.run(dir);
-    } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
-      throw new IOException("Interrupted", e);
-    } finally {
-      if (acquired) slots.release();
-      deleteQuietly(dir);
-    }
+  private Path gitCacheRoot() {
+    return baseDir().resolve("kkrepo-go-git");
   }
 
   private Path createWorkDir() throws IOException {
-    Path base = tempDir.isEmpty() ? Paths.get(System.getProperty("java.io.tmpdir")) : Paths.get(tempDir);
+    Path base = baseDir();
     Files.createDirectories(base);
+    sweepGitCache(base);
     long free = Files.getFileStore(base).getUsableSpace();
     if (minFreeBytes > 0 && free < minFreeBytes) {
       throw new IOException("Not enough free disk space in " + base + " for private module fetches ("
@@ -376,77 +393,87 @@ public class GoPrivateModuleService {
     return Files.createTempDirectory(base, "kkrepo-go-");
   }
 
-  private List<String> listVersions(Path dir, GoPrivateModuleDao.Config config, String module)
-      throws IOException, InterruptedException {
-    JsonNode out = run(dir, config, "list", "-m", "-versions", "-json", module + "@latest");
-    List<String> versions = new ArrayList<>();
-    for (JsonNode v : out.path("Versions")) versions.add(v.asText());
-    return GoVersions.listVersions(versions);
+  /**
+   * Drops cached git repositories idle for a week, and the least recently used ones while free
+   * space is below min-free-bytes. Repositories in use are skipped.
+   */
+  void sweepGitCache(Path base) {
+    long now = System.nanoTime();
+    boolean lowSpace;
+    try {
+      lowSpace = minFreeBytes > 0 && Files.getFileStore(base).getUsableSpace() < minFreeBytes;
+    } catch (IOException e) {
+      lowSpace = false;
+    }
+    if (!lowSpace && now - lastSweep < SWEEP_INTERVAL_NANOS) return;
+    lastSweep = now;
+    Path root = gitCacheRoot();
+    if (!Files.isDirectory(root)) return;
+    List<Path> repos;
+    try (Stream<Path> list = Files.list(root)) {
+      repos = new ArrayList<>(list.filter(Files::isDirectory).toList());
+    } catch (IOException e) {
+      return;
+    }
+    Map<Path, Instant> used = new HashMap<>();
+    for (Path repo : repos) used.put(repo, lastUsed(repo));
+    repos.sort(Comparator.comparing(used::get));
+    Instant idle = Instant.now().minus(GIT_CACHE_IDLE);
+    for (Path repo : repos) {
+      boolean stale = used.get(repo).isBefore(idle);
+      if (!stale && !lowSpace) continue;
+      Lock lock = repoLocks.get(repo.getFileName().toString());
+      if (!lock.tryLock()) continue;
+      try {
+        deleteQuietly(repo);
+        log.info("Removed cached git repository of private Go modules: {}", repo.getFileName());
+      } finally {
+        lock.unlock();
+      }
+      if (lowSpace) {
+        try {
+          lowSpace = Files.getFileStore(base).getUsableSpace() < minFreeBytes;
+        } catch (IOException e) {
+          lowSpace = false;
+        }
+      }
+    }
+  }
+
+  private static Instant lastUsed(Path repo) {
+    try {
+      Path marker = repo.resolve(GoGitModuleSource.MARKER);
+      FileTime t = Files.getLastModifiedTime(Files.exists(marker) ? marker : repo);
+      return t.toInstant();
+    } catch (IOException e) {
+      return Instant.EPOCH;
+    }
   }
 
   private InputStream fetchLocked(long repositoryId, GoPath path) throws IOException {
     GoPrivateModuleDao.Config config = dao.find(repositoryId).orElseThrow(() -> new NotFound(path.path()));
-    String module = path.module();
-    boolean acquired = false;
-    Path dir = createWorkDir();
-    boolean keep = false;
-    try {
-      acquired = slots.tryAcquire(timeoutSeconds, TimeUnit.SECONDS);
-      if (!acquired) throw new IOException("Too many concurrent private module fetches");
-      writeConfig(dir, config);
-      switch (path.kind()) {
-        case LIST -> {
-          return new ByteArrayInputStream(
-              String.join("\n", listVersions(dir, config, module)).getBytes(StandardCharsets.UTF_8));
-        }
-        case LATEST -> {
-          JsonNode out = run(dir, config, "mod", "download", "-json", module + "@latest");
-          return readSmall(dir, out.path("Info").asText());
-        }
-        default -> {
-          JsonNode out = run(dir, config, "mod", "download", "-json", module + "@" + path.version());
-          String file = switch (path.kind()) {
-            case INFO -> out.path("Info").asText();
-            case MODULE -> out.path("GoMod").asText();
-            default -> out.path("Zip").asText();
-          };
-          InputStream body = open(dir, file);
-          keep = true;
-          return body;
-        }
-      }
-    } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
-      throw new IOException("Interrupted", e);
-    } finally {
-      if (acquired) slots.release();
-      if (!keep) deleteQuietly(dir);
-    }
+    return withSource(repositoryId, config, path.module(), (source, dir) -> switch (path.kind()) {
+      case LIST -> new ByteArrayInputStream(
+          String.join("\n", GoVersions.listVersions(source.versions())).getBytes(StandardCharsets.UTF_8));
+      case LATEST -> new ByteArrayInputStream(source.latest().json().getBytes(StandardCharsets.UTF_8));
+      default -> open(download(source, dir, path).get(path.kind()), path);
+    });
   }
 
-  private static InputStream readSmall(Path dir, String file) throws IOException {
-    if (file == null || file.isBlank() || !Files.exists(Paths.get(file))) throw new NotFound(file);
-    return new ByteArrayInputStream(Files.readAllBytes(Paths.get(file)));
-  }
-
-  private InputStream open(Path dir, String file) throws IOException {
-    if (file == null || file.isBlank() || !Files.exists(Paths.get(file))) throw new NotFound(file);
-    Path f = Paths.get(file);
-    checkSize(f);
-    long size = Files.size(f);
-    // Small files are read now so the temp dir can go; the zip streams and cleans up on close.
-    if (size < MEMORY_LIMIT) {
-      byte[] bytes = Files.readAllBytes(f);
-      deleteQuietly(dir);
-      return new ByteArrayInputStream(bytes);
-    }
-    return new FilterInputStream(Files.newInputStream(f)) {
+  /** Reads the file now when small; otherwise copies it out of the work dir, removed on close. */
+  private InputStream open(Path file, GoPath path) throws IOException {
+    if (file == null) throw new NotFound(path.path());
+    checkSize(file);
+    if (Files.size(file) < MEMORY_LIMIT) return new ByteArrayInputStream(Files.readAllBytes(file));
+    Path copy = Files.createTempFile(baseDir(), "kkrepo-go-body-", ".tmp");
+    Files.move(file, copy, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+    return new FilterInputStream(Files.newInputStream(copy)) {
       @Override
       public void close() throws IOException {
         try {
           super.close();
         } finally {
-          deleteQuietly(dir);
+          Files.deleteIfExists(copy);
         }
       }
     };
@@ -459,8 +486,8 @@ public class GoPrivateModuleService {
     Files.writeString(dir.resolve("known_hosts"), ensureNl(c.sshKnownHosts()));
     Files.writeString(dir.resolve("gitconfig"), ensureNl(c.gitConfig()));
     if (!ssh) {
-      // go (go-get discovery) and git (curl) both read $HOME/.netrc.
-      String login = blank(c.httpsUsername()) ? "oauth2" : c.httpsUsername().trim();
+      // git over HTTPS (curl) reads $HOME/.netrc.
+      String login = httpsLogin(c);
       StringBuilder netrc = new StringBuilder();
       for (String host : hosts(c.patterns())) {
         netrc.append("machine ").append(host).append(" login ").append(login)
@@ -468,6 +495,33 @@ public class GoPrivateModuleService {
       }
       writeSecret(dir.resolve(".netrc"), netrc.toString());
     }
+  }
+
+  private static String httpsLogin(GoPrivateModuleDao.Config c) {
+    return blank(c.httpsUsername()) ? "oauth2" : c.httpsUsername().trim();
+  }
+
+  /** Tests only: go-get discovery over {@code scheme} through {@code proxy}. */
+  void goGetForTests(String scheme, ProxySelector proxy) {
+    goGetScheme = scheme;
+    goGetClient = GoImportDiscovery.newClient(proxy);
+  }
+
+  private static Map<String, String> gitEnv(Path dir, GoPrivateModuleDao.Config config) {
+    Map<String, String> env = new HashMap<>();
+    env.put("HOME", dir.toString());
+    env.put("NETRC", dir.resolve(".netrc").toString());
+    env.put("GIT_TERMINAL_PROMPT", "0");
+    env.put("GIT_CONFIG_GLOBAL", dir.resolve("gitconfig").toString());
+    env.put("GIT_CONFIG_NOSYSTEM", "1");
+    env.put("GIT_CEILING_DIRECTORIES", dir.getParent().toString());
+    String hostKeys = config.insecureHostKey()
+        ? " -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+        : " -o StrictHostKeyChecking=yes -o UserKnownHostsFile=" + dir.resolve("known_hosts");
+    String identity = !usesSsh(config) || blank(config.sshPrivateKey())
+        ? "" : " -i " + dir.resolve("id") + " -o IdentitiesOnly=yes";
+    env.put("GIT_SSH_COMMAND", "ssh -F " + dir.resolve("ssh_config") + identity + " -o BatchMode=yes" + hostKeys);
+    return env;
   }
 
   private static void writeSecret(Path file, String content) throws IOException {
@@ -481,57 +535,6 @@ public class GoPrivateModuleService {
 
   private static String ensureNl(String s) {
     return s == null ? "" : s.endsWith("\n") ? s : s + "\n";
-  }
-
-  private JsonNode run(Path dir, GoPrivateModuleDao.Config config, String... args)
-      throws IOException, InterruptedException {
-    List<String> cmd = new ArrayList<>();
-    cmd.add(goBinary);
-    cmd.addAll(List.of(args));
-    ProcessBuilder pb = new ProcessBuilder(cmd).directory(dir.toFile());
-    Map<String, String> env = pb.environment();
-    env.put("HOME", dir.toString());
-    env.put("NETRC", dir.resolve(".netrc").toString());
-    env.put("GOMODCACHE", dir.resolve("mod").toString());
-    env.put("GOCACHE", dir.resolve("cache").toString());
-    env.put("GOPATH", dir.resolve("gopath").toString());
-    env.put("GOFLAGS", "-modcacherw");
-    env.put("GOPROXY", "direct");
-    env.put("GOSUMDB", "off");
-    env.put("GOPRIVATE", "*");
-    env.put("GOTOOLCHAIN", "local");
-    env.put("GIT_TERMINAL_PROMPT", "0");
-    env.put("GIT_CONFIG_GLOBAL", dir.resolve("gitconfig").toString());
-    env.put("GIT_CONFIG_NOSYSTEM", "1");
-    String hostKeys = config.insecureHostKey()
-        ? " -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
-        : " -o StrictHostKeyChecking=yes -o UserKnownHostsFile=" + dir.resolve("known_hosts");
-    String identity = !usesSsh(config) || blank(config.sshPrivateKey()) ? "" : " -i " + dir.resolve("id") + " -o IdentitiesOnly=yes";
-    env.put("GIT_SSH_COMMAND", "ssh -F " + dir.resolve("ssh_config") + identity + " -o BatchMode=yes" + hostKeys);
-    Path outFile = dir.resolve("out.json");
-    Path errFile = dir.resolve("err.txt");
-    pb.redirectOutput(outFile.toFile()).redirectError(errFile.toFile());
-    Process p = pb.start();
-    if (!p.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
-      p.destroyForcibly();
-      throw new IOException("go " + String.join(" ", args) + " timed out after " + timeoutSeconds + "s");
-    }
-    String out = Files.exists(outFile) ? Files.readString(outFile) : "";
-    String err = Files.exists(errFile) ? Files.readString(errFile) : "";
-    JsonNode json;
-    try {
-      json = out.isBlank() ? JSON.createObjectNode() : JSON.readTree(out);
-    } catch (IOException e) {
-      json = JSON.createObjectNode();
-    }
-    String jsonErr = json.path("Error").asText("");
-    if (p.exitValue() != 0 || !jsonErr.isEmpty()) {
-      String msg = (jsonErr.isEmpty() ? err : jsonErr + "\n" + err).trim();
-      String hint = explain(msg);
-      if (hint == null && NOT_FOUND.matcher(msg).find()) throw new NotFound(shorten(msg));
-      throw new IOException((hint == null ? "go failed" : hint) + ": " + shorten(msg));
-    }
-    return json;
   }
 
   /** A short reason for common git / ssh failures, or null. */
@@ -553,10 +556,6 @@ public class GoPrivateModuleService {
       return "HTTPS credentials missing or rejected";
     }
     return null;
-  }
-
-  private static String shorten(String msg) {
-    return msg.length() > 500 ? msg.substring(0, 500) : msg;
   }
 
   private static void deleteQuietly(Path dir) {

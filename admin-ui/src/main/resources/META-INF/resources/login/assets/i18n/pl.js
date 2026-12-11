@@ -919,7 +919,7 @@ window.kkrepoI18n?.registerDictionary("pl", {
     "Connection failed": "Nie udało się połączyć",
     "Via proxy": "Przez proxy",
     "Private Go modules": "Prywatne moduły Go",
-    "go or git is missing on this server: private module fetching is disabled.": "Na tym serwerze brakuje go lub git: pobieranie prywatnych modułów jest wyłączone.",
+    "git is missing on this server: private module fetching is disabled.": "Na tym serwerze brakuje git: pobieranie prywatnych modułów jest wyłączone.",
     "Enable private module fetching for this repository": "Włącz pobieranie prywatnych modułów dla tego repozytorium",
     "Module patterns (one per line, e.g. git.example.com/*)": "Wzorce modułów (jeden w wierszu, np. git.example.com/*)",
     "SSH private key": "Prywatny klucz SSH",

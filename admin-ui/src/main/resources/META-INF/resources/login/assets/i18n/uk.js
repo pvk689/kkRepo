@@ -919,7 +919,7 @@ window.kkrepoI18n?.registerDictionary("uk", {
     "Connection failed": "Помилка з’єднання",
     "Via proxy": "Через проксі",
     "Private Go modules": "Приватні модулі Go",
-    "go or git is missing on this server: private module fetching is disabled.": "На сервері немає go або git: завантаження приватних модулів вимкнено.",
+    "git is missing on this server: private module fetching is disabled.": "На сервері немає git: завантаження приватних модулів вимкнено.",
     "Enable private module fetching for this repository": "Увімкнути завантаження приватних модулів для цього репозиторію",
     "Module patterns (one per line, e.g. git.example.com/*)": "Шаблони модулів (по одному в рядку, напр. git.example.com/*)",
     "SSH private key": "Закритий ключ SSH",

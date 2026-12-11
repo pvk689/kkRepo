@@ -83,7 +83,7 @@ public class GoPrivateModuleController {
       throw bad("An HTTPS access token is required");
     }
     if (!service.available()) {
-      throw bad("go and git are not available on this server");
+      throw bad("git is not available on this server");
     }
     if (ssh && !service.sshAvailable()) {
       throw bad("ssh is not available on this server");

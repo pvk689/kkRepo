@@ -919,7 +919,7 @@ window.kkrepoI18n?.registerDictionary("ko", {
     "Connection failed": "연결 실패",
     "Via proxy": "프록시 경유",
     "Private Go modules": "비공개 Go 모듈",
-    "go or git is missing on this server: private module fetching is disabled.": "이 서버에 go 또는 git이 없습니다: 비공개 모듈 가져오기가 비활성화되었습니다.",
+    "git is missing on this server: private module fetching is disabled.": "이 서버에 git이 없습니다: 비공개 모듈 가져오기가 비활성화되었습니다.",
     "Enable private module fetching for this repository": "이 저장소에서 비공개 모듈 가져오기 사용",
     "Module patterns (one per line, e.g. git.example.com/*)": "모듈 패턴 (한 줄에 하나, 예: git.example.com/*)",
     "SSH private key": "SSH 개인 키",

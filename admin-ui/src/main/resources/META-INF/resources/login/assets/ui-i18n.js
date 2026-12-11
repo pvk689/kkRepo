@@ -29,7 +29,7 @@
     "Authentication": "认证方式",
     "SSH key": "SSH 密钥",
     "Private Go modules": "私有 Go 模块",
-    "go or git is missing on this server: private module fetching is disabled.": "服务器缺少 go 或 git：私有模块拉取已禁用。",
+    "git is missing on this server: private module fetching is disabled.": "服务器缺少 git：私有模块拉取已禁用。",
     "Enable private module fetching for this repository": "为此仓库启用私有模块拉取",
     "Module patterns (one per line, e.g. git.example.com/*)": "模块匹配规则（每行一个，例如 git.example.com/*）",
     "SSH private key": "SSH 私钥",

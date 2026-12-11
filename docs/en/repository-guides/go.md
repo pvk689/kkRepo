@@ -123,21 +123,72 @@ repository and fill **Private Go modules** (or `PUT /internal/repositories/{name
   optional **HTTPS username**, default `oauth2`). Saving one method drops the stored credentials and
   settings of the other. Keys and tokens are stored encrypted in the database; leave the field empty
   on update to keep the stored value. The token is sent only to the hosts of the module
-  patterns (through a `.netrc` file), for `go-get` discovery and `git` over HTTPS.
+  patterns: to `git` over HTTPS (through a `.netrc` file) and, as HTTP Basic auth, to go-get
+  discovery requests (`https://<module>?go-get=1`). With an SSH key, discovery requests carry no
+  credentials.
 - **Trusted SSH host keys** (SSH only): required, so the host key is verified. Tick
   **Disable SSH host key checking** only on a trusted network.
-- **SSH client settings / Git settings** (SSH only): optional, for example a custom SSH port or `insteadOf`
-  rewrites to SSH.
+- **SSH client settings / Git settings** (SSH only): optional, for example a custom SSH port.
+  Repository URLs are `https://` URLs (see below), so SSH needs an `insteadOf` rewrite such as
+  `[url "git@git.example.com:"] insteadOf = https://git.example.com/`.
 
 **Test connection** lists the versions of a module path with the values in the form, before they
 are saved (`POST /internal/repositories/{name}/go-private/test` with the same body plus `module`).
 Errors name the usual causes: SSH key rejected, host key not trusted, host not resolved, connection
 timed out or refused, HTTPS credentials missing or rejected.
 
-Matching modules are fetched with `go mod download` and then cached like any other module; one download stores the `.info`, `.mod` and `.zip` of that
-version together, so the
-second request is served from the blob store. A module or version that does not exist is remembered
-by the proxy's negative cache. One fetch per module version runs at a time across replicas, and a
+Matching modules are fetched with `git` (no `go` binary, so the `go` line of a module's `go.mod`
+does not matter) and then cached like any other module; one fetch stores the `.info`, `.mod` and
+`.zip` of that version together, so the second request is served from the blob store. kkrepo
+follows the go command (`GOPROXY=direct`):
+
+- The repository is found in the go command's order. Known hosts have a fixed root
+  (`github.com/<owner>/<repo>`, `bitbucket.org/<owner>/<repo>`, and the other git hosts the go
+  command knows), and so has a path with a `.git` element (`git.example.com/group/repo.git/sub`:
+  the repository `git.example.com/group/repo`, tried over `https://`, then `ssh://`). Other paths
+  use go-get discovery: `https://<module>?go-get=1` (redirects only to `https://`, at most 10) and its
+  `<meta name="go-import" content="prefix vcs repo-url [subdir]">` tags. As the go command does,
+  the tag whose prefix covers the module path is used, several matching tags are an error, a prefix
+  shorter than the module path must give the same tag on its own page, and `mod` entries are
+  ignored (direct mode). Only `git` is supported; another vcs is reported as such.
+- Vanity import paths work: `go.example.com/x` whose tag points to a repository on GitHub or GitLab
+  is fetched from that repository URL and served under `go.example.com/x`. Credentials and
+  `insteadOf` rewrites apply to the host of the repository URL, so that host must be reachable
+  with the stored settings (for an HTTPS token: listed among the module pattern hosts).
+- The root from go-get is checked with `git ls-remote`. When discovery fails, or git does not
+  find that repository (GitLab answers an unauthenticated request for a nested-group path
+  `host/a/b/c` with `host/a/b`), kkrepo probes the prefixes of the module path, shortest first
+  from two elements after the host, and uses the first one `git ls-remote` accepts. A go-get root
+  that git accepts is used as is, even when it is shorter than the module path, like the go
+  command: on GitLab a path is either a group or a project, never both, so a longer repository
+  cannot exist under it. Roots are cached for an hour per node.
+- Tags under the module directory (`sub/v1.2.3`) and major version (`/vN`, root or `vN/`
+  subdirectory) make `@v/list`; `vN` tags (N >= 2) of a repository without a root `go.mod` are
+  listed as `+incompatible`. `@v/list` lists retracted versions too (clients filter them).
+- `@latest` follows the go command's `latest` query: the highest release, else the highest
+  prerelease, else the version of the default branch head, leaving out versions retracted by
+  the `retract` directives (single versions, `[low, high]` ranges, blocks) of the go.mod of the
+  latest version found without retractions, so a version can retract itself. A head commit gets
+  its highest non-retracted tag, else a pseudo-version based on the highest non-retracted tag it
+  contains. When all of these are retracted there is no `@latest` (404).
+- `.info` and `@latest` hold `Version`, `Time` and the `Origin` the go command records in direct
+  mode: `VCS` (`git`), `URL` (the repository URL), `Subdir` (module directory, when not the root),
+  `Hash` (commit) and, for a tag, `Ref` (`refs/tags/<tag>`).
+- Tags are fetched with `--depth=1`. Pseudo-versions must match the commit hash and committer
+  time, and their base tag must be an ancestor. A commit at the tip of a ref is fetched with
+  `--depth=1`; otherwise the default branch is fetched back to the commit's time
+  (`--shallow-since`), and for the ancestor check back to the base tag's time. Only when that
+  does not find the commit or the path to the tag is the full history fetched.
+- The `.zip` follows `golang.org/x/mod/zip`: `git archive` with `export-ignore` and `export-subst`
+  disabled (as the go command does), nested modules, vendored packages and symlinks left out, the
+  root `LICENSE` added to a module in a subdirectory, 500 MiB limit. The `go.sum` hashes are the
+  ones the go command computes.
+
+Bare git repositories are kept per proxy repository under `<temp-dir>/kkrepo-go-git` as a
+node-local cache: removed after a week unused, or least recently used first when free space is
+below `min-free-bytes`; any replica rebuilds them on demand.
+
+A module or version that does not exist is remembered by the proxy's negative cache. One fetch per module version runs at a time across replicas, and a
 replica that waited re-checks the cache before fetching again. Settings:
 
 | Property | Default | Meaning |
@@ -152,7 +203,7 @@ Each fetch is logged (`Private Go module fetch: repository=... path=... kind=...
 durationMs=...`) and timed by the metric `kkrepo_go_private_fetch` with tags `kind` and `outcome`
 (`ok`, `cached`, `not_found`, `error`).
 
-The image needs `go` and `git`, plus `ssh` for SSH keys; the official Dockerfile installs them.
+The image needs `git`, plus `ssh` for SSH keys; the official Dockerfile installs them.
 Without them the feature stays off (the form says so) and the Go proxy works as before.
 
 Access:

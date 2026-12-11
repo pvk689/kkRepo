@@ -112,18 +112,59 @@ SSH 或 git 凭据。在管理控制台打开该 proxy 仓库，填写 **Private
 - **Module patterns**：每行一个，例如 `git.example.com/*` 或 `github.com/acme/*`。
 - **Authentication**：二选一，**SSH key**（SSH 私钥）或 **HTTPS access token**（可选 **HTTPS username**，
   默认 `oauth2`）。保存一种方式时会清除另一种方式已保存的凭据和设置。密钥和令牌都加密保存在数据库中；
-  更新时留空表示保留原值。令牌只发送给模块匹配规则中的主机（通过
-  `.netrc` 文件），用于 `go-get` 发现和通过 HTTPS 的 `git`。
+  更新时留空表示保留原值。令牌只发送给模块匹配规则中的主机：用于通过 HTTPS 的 `git`（通过 `.netrc`
+  文件），并以 HTTP Basic 认证用于 go-get 发现请求（`https://<module>?go-get=1`）。使用 SSH 密钥时，
+  发现请求不携带凭据。
 - **Trusted SSH host keys**（仅 SSH）：必填，用于校验主机密钥；仅在可信网络中才勾选
   **Disable SSH host key checking**。
-- **SSH client settings / Git settings**（仅 SSH）：可选，例如自定义 SSH 端口或改写为 SSH 的 `insteadOf`。
+- **SSH client settings / Git settings**（仅 SSH）：可选，例如自定义 SSH 端口。仓库 URL 为
+  `https://` URL（见下文），因此 SSH 需要 `insteadOf` 改写，例如
+  `[url "git@git.example.com:"] insteadOf = https://git.example.com/`。
 
 **Test connection** 使用表单中尚未保存的值列出某个模块路径的版本
 （`POST /internal/repositories/{name}/go-private/test`，请求体相同，另加 `module`）。错误信息会指出
 常见原因：SSH 密钥被拒绝、主机密钥不受信任、主机名无法解析、连接超时或被拒绝、HTTPS 凭据缺失或被拒绝。
 
-匹配的 module 通过 `go mod download` 拉取，之后与普通 module 一样被缓存；一次下载同时保存该版本的 `.info`、`.mod` 和 `.zip`，第二次请求直接从 blob store
-返回。不存在的模块或版本会记入 proxy 的负缓存。同一 module 版本在多个副本间同一时刻只拉取一次，
+匹配的 module 通过 `git` 拉取（不需要 `go` 程序，因此 module `go.mod` 中的 `go` 版本不受限制），之后与普通
+module 一样被缓存；一次拉取同时保存该版本的 `.info`、`.mod` 和 `.zip`，第二次请求直接从 blob store 返回。
+kkrepo 按 go 命令（`GOPROXY=direct`）的规则处理：
+
+- 仓库按 go 命令的顺序查找。已知主机的仓库根是固定的（`github.com/<owner>/<repo>`、
+  `bitbucket.org/<owner>/<repo>` 以及 go 命令认识的其他 git 主机）；路径中带 `.git` 段的也是固定的
+  （`git.example.com/group/repo.git/sub` 的仓库是 `git.example.com/group/repo`，先试 `https://`，再试
+  `ssh://`）。其他路径使用 go-get 发现：请求 `https://<module>?go-get=1`（只跟随到 `https://` 的重定向，
+  最多 10 次），读取 `<meta name="go-import" content="prefix vcs repo-url [subdir]">`。与 go 命令一致：
+  使用前缀覆盖 module 路径的那个 tag，多个 tag 同时匹配视为错误，比 module 路径短的前缀必须在它自己的
+  页面上给出相同的 tag，`mod` 条目被忽略（direct 模式）。只支持 `git`，其他 vcs 会明确报错。
+- 支持 vanity import 路径：`go.example.com/x` 的 tag 指向 GitHub 或 GitLab 上的仓库时，从该仓库 URL
+  拉取，并以 `go.example.com/x` 提供。凭据和 `insteadOf` 改写作用于仓库 URL 的主机，因此该主机必须能用
+  已保存的设置访问（HTTPS 令牌：需在模块匹配规则的主机中）。
+- go-get 得到的仓库根用 `git ls-remote` 校验。发现失败，或 git 找不到该仓库时（GitLab 对未认证请求的
+  嵌套群组路径 `host/a/b/c` 返回 `host/a/b`），kkrepo 从主机之后两段开始由短到长探测 module 路径的前缀，
+  使用第一个 `git ls-remote` 接受的前缀。git 接受的 go-get 仓库根即使比 module 路径短也直接使用，与 go
+  命令一致：GitLab 中一个路径要么是群组要么是项目，不会同时是两者，因此其下不可能存在更长的仓库。
+  仓库根在每个节点缓存一小时。
+- module 目录下的 tag（`sub/v1.2.3`）和主版本（`/vN`，位于根目录或 `vN/` 子目录）组成 `@v/list`；没有
+  `go.mod` 的仓库中更高主版本的 tag 以 `+incompatible` 列出。`@v/list` 也列出被 retract 的版本（由客户端
+  过滤）。
+- `@latest` 遵循 go 命令的 `latest` 查询：最高正式版本，其次最高预发布版本，否则为默认分支最新提交的版本；
+  排除被 retract 的版本，retract 来自不考虑 retract 时的最新版本的 go.mod 中的 `retract` 指令（单个版本、
+  `[low, high]` 区间、块形式），因此版本可以 retract 自身。默认分支最新提交取其上最高的未 retract tag，
+  否则为基于其包含的最高未 retract tag 的 pseudo-version。这些全部被 retract 时没有 `@latest`（404）。
+- `.info` 和 `@latest` 包含 `Version`、`Time` 以及 go 命令在 direct 模式下记录的 `Origin`：`VCS`
+  （`git`）、`URL`（仓库 URL）、`Subdir`（module 目录，不在根目录时）、`Hash`（提交），tag 版本还有
+  `Ref`（`refs/tags/<tag>`）。
+- tag 使用 `--depth=1` 拉取。pseudo-version 必须与提交哈希和提交者时间一致，且其基准 tag 必须是祖先。
+  位于某个 ref 顶端的提交用 `--depth=1` 拉取；否则把默认分支拉取到该提交的时间（`--shallow-since`），
+  祖先检查时再拉取到基准 tag 的时间。只有这样仍找不到提交或到 tag 的路径时才拉取完整历史。
+- `.zip` 遵循 `golang.org/x/mod/zip`：使用 `git archive` 并像 go 命令一样禁用 `export-ignore` 与
+  `export-subst`，排除嵌套 module、vendor 包和符号链接，子目录中的 module 补上根目录 `LICENSE`，上限
+  500 MiB。`go.sum` 哈希与 go 命令计算的一致。
+
+bare git 仓库按 proxy 仓库保存在 `<temp-dir>/kkrepo-go-git`，是节点本地缓存：一周未使用即删除，可用空间
+低于 `min-free-bytes` 时按最久未使用先删除；任何副本都会按需重建。
+
+不存在的模块或版本会记入 proxy 的负缓存。同一 module 版本在多个副本间同一时刻只拉取一次，
 等待过的副本会先重新检查缓存。配置项：
 
 | 属性 | 默认值 | 含义 |
@@ -138,7 +179,7 @@ SSH 或 git 凭据。在管理控制台打开该 proxy 仓库，填写 **Private
 durationMs=...`），并由指标 `kkrepo_go_private_fetch` 计时，标签为 `kind` 和 `outcome`
 （`ok`、`cached`、`not_found`、`error`）。
 
-镜像需要 `go`、`git`，使用 SSH 密钥时还需要 `ssh`；官方 Dockerfile 已安装。缺少时该功能保持关闭
+镜像需要 `git`，使用 SSH 密钥时还需要 `ssh`；官方 Dockerfile 已安装。缺少时该功能保持关闭
 （表单会提示），Go proxy 照常工作。
 
 访问控制：

@@ -1,12 +1,9 @@
 FROM eclipse-temurin:25-jre-jammy
 
-# go + git + ssh: private Go modules (go-private)
-ARG GO_VERSION=1.24.7
+# git + ssh: private Go modules (go-private)
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git openssh-client ca-certificates curl \
-    && curl -fsSL https://go.dev/dl/go${GO_VERSION}.linux-$(dpkg --print-architecture).tar.gz | tar -C /usr/local -xz \
+    && apt-get install -y --no-install-recommends git openssh-client ca-certificates \
     && rm -rf /var/lib/apt/lists/*
-ENV PATH=/usr/local/go/bin:$PATH
 
 WORKDIR /app
 
