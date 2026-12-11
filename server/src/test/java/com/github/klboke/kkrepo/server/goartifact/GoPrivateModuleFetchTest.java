@@ -511,6 +511,37 @@ class GoPrivateModuleFetchTest {
         () -> version("git.example/owner/deep", "v1.0.1-0.20220101000001-" + mid.substring(0, 12)));
   }
 
+  @Test
+  void shallowEntryWithoutCommitIsRepaired() throws Exception {
+    Repo r = new Repo("broken");
+    r.file("go.mod", "module git.example/owner/broken\n");
+    String old = r.commit("2020-01-01T00:00:00Z");
+    r.tag("v0.1.0");
+    r.file("a", "1\n");
+    r.commit("2021-01-01T00:00:00Z");
+    r.tag("v1.0.0");
+    r.file("b", "2\n");
+    String mid = r.commit("2022-01-01T00:00:00Z");
+    r.file("c", "3\n");
+    r.commit("2024-01-01T00:00:00Z");
+    r.publish();
+
+    version("git.example/owner/broken", "v1.0.1-0.20220101000000-" + mid.substring(0, 12));
+    Path cache;
+    try (var dirs = Files.list(tmp.resolve("work").resolve("kkrepo-go-git"))) {
+      cache = dirs.filter(Files::isDirectory).findFirst().orElseThrow();
+    }
+    // A boundary commit missing from the object store, as left by an aborted fetch.
+    String missing = "15b492f5d17818a10bcd72108446a00c74133e69";
+    Files.writeString(cache.resolve("shallow"), missing + "\n", java.nio.file.StandardOpenOption.APPEND);
+
+    String olderBase = "v0.1.1-0.20220101000000-" + mid.substring(0, 12);
+    assertEquals(info(olderBase, "2022-01-01T00:00:00Z", url("broken"), "", mid, ""),
+        new String(version("git.example/owner/broken", olderBase).get(GoAssetKind.INFO), StandardCharsets.UTF_8));
+    assertTrue(hasObject(cache, old));
+    assertFalse(Files.exists(cache.resolve("shallow")) && Files.readString(cache.resolve("shallow")).contains(missing));
+  }
+
   private static boolean hasObject(Path bare, String hash) throws InterruptedException {
     try {
       git(bare, null, "cat-file", "-e", hash + "^{commit}");

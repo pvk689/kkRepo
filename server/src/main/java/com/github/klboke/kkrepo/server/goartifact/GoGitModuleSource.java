@@ -713,14 +713,8 @@ final class GoGitModuleSource {
     }
     try {
       repo = cacheRoot.resolve(name);
-      if (!Files.exists(repo.resolve("HEAD"))) {
-        Files.createDirectories(cacheRoot);
-        GoGit.Result r = git.run(null, "init", "--bare", "-q", repo.toString());
-        if (r.exit() != 0) throw fail(r, "git init");
-        // As cmd/go: archives ignore export-ignore / export-subst so the zip hash is stable.
-        Files.createDirectories(repo.resolve("info"));
-        Files.writeString(repo.resolve("info/attributes"), "\n* -export-subst -export-ignore\n");
-      }
+      if (!Files.exists(repo.resolve("HEAD"))) initRepo();
+      repairShallow();
       Path marker = repo.resolve(MARKER);
       if (!Files.exists(marker)) Files.createFile(marker);
       Files.setLastModifiedTime(marker, FileTime.from(Instant.now()));
@@ -728,6 +722,48 @@ final class GoGitModuleSource {
     } finally {
       lock.unlock();
     }
+  }
+
+  private void initRepo() throws IOException {
+    Files.createDirectories(cacheRoot);
+    GoGit.Result r = git.run(null, "init", "--bare", "-q", repo.toString());
+    if (r.exit() != 0) throw fail(r, "git init");
+    // As cmd/go: archives ignore export-ignore / export-subst so the zip hash is stable.
+    Files.createDirectories(repo.resolve("info"));
+    Files.writeString(repo.resolve("info/attributes"), "\n* -export-subst -export-ignore\n");
+  }
+
+  /**
+   * Drops shallow boundaries whose commit is missing (left by an aborted or mixed-depth fetch);
+   * with one of them, git fails every later fetch with "error in object: unshallow".
+   */
+  private void repairShallow() throws IOException {
+    Path file = repo.resolve("shallow");
+    if (!Files.exists(file)) return;
+    List<String> keep = new ArrayList<>();
+    int dropped = 0;
+    for (String line : Files.readAllLines(file, StandardCharsets.UTF_8)) {
+      String sha = line.trim();
+      if (sha.isEmpty()) continue;
+      if (git.run(repo, "cat-file", "-e", sha + "^{commit}").exit() == 0) keep.add(sha);
+      else dropped++;
+    }
+    if (dropped == 0) return;
+    log.warn("Dropped {} missing shallow commit(s) in the git cache of {}", dropped, repoUrl);
+    if (keep.isEmpty()) Files.delete(file);
+    else Files.writeString(file, String.join("\n", keep) + "\n", StandardCharsets.UTF_8);
+  }
+
+  /** Last resort for a broken cache: start the bare repository again. */
+  private void resetRepo() throws IOException {
+    log.warn("Resetting the git cache of {}", repoUrl);
+    if (Files.exists(repo)) {
+      try (var paths = Files.walk(repo)) {
+        for (Path x : paths.sorted(Comparator.reverseOrder()).toList()) Files.deleteIfExists(x);
+      }
+    }
+    initRepo();
+    Files.createFile(repo.resolve(MARKER));
   }
 
   static String cacheName(String key) {
@@ -801,13 +837,36 @@ final class GoGitModuleSource {
 
   private void fetchAll() throws IOException {
     if (fetchedAll) return;
-    GoGit.Result r = git.run(repo, "fetch", "-f", repoUrl, "refs/heads/*:refs/heads/*", "refs/tags/*:refs/tags/*");
+    GoGit.Result r = fetchAllRefs();
+    if (r.exit() != 0 && !hostOrCredentials(r)) {
+      resetRepo();
+      r = fetchAllRefs();
+    }
     if (r.exit() != 0) throw fail(r, "git fetch");
     if (shallow()) {
+      repairShallow();
       r = git.run(repo, "fetch", "--unshallow", "-f", repoUrl);
+      if (r.exit() != 0 && !hostOrCredentials(r)) {
+        resetRepo();
+        r = fetchAllRefs();
+      }
       if (r.exit() != 0) throw fail(r, "git fetch --unshallow");
     }
     fetchedAll = true;
+  }
+
+  private GoGit.Result fetchAllRefs() throws IOException {
+    return git.run(repo, "fetch", "-f", repoUrl, "refs/heads/*:refs/heads/*", "refs/tags/*:refs/tags/*");
+  }
+
+  /** A host or credential failure: a fresh repository would fail the same way. */
+  private static boolean hostOrCredentials(GoGit.Result r) {
+    try {
+      IOException e = fail(r, "git fetch");
+      return e instanceof GoGit.HostUnreachable || e instanceof GoGit.CredentialsRejected;
+    } catch (GoPrivateModuleService.NotFound e) {
+      return false;
+    }
   }
 
   private Instant commitTime(String hash) throws IOException {
