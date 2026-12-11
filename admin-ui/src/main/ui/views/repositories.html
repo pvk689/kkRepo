@@ -526,6 +526,61 @@
                 </div>
               </div>
             </fieldset>
+            <fieldset class="form-grid" id="repository-go-private-fields" hidden>
+              <legend>Private Go modules</legend>
+              <div class="full-width muted-row" id="repository-go-private-unavailable" hidden>go or git is missing on this server: private module fetching is disabled.</div>
+              <label class="checkbox-field full-width">
+                <input id="repository-go-private-enabled" type="checkbox">
+                <span>Enable private module fetching for this repository</span>
+              </label>
+              <label class="full-width">
+                <span>Module patterns (one per line, e.g. git.example.com/*)</span>
+                <textarea id="repository-go-private-patterns" rows="3" autocomplete="off" spellcheck="false"></textarea>
+              </label>
+              <label class="full-width">
+                <span>Authentication</span>
+                <select id="repository-go-private-auth">
+                  <option value="SSH">SSH key</option>
+                  <option value="HTTPS">HTTPS access token</option>
+                </select>
+              </label>
+              <label data-go-auth="SSH" class="full-width">
+                <span>SSH private key <span class="muted" id="repository-go-private-key-state"></span></span>
+                <textarea id="repository-go-private-key" rows="5" autocomplete="off" spellcheck="false" placeholder="-----BEGIN OPENSSH PRIVATE KEY----- (leave empty to keep the stored key)"></textarea>
+              </label>
+              <label data-go-auth="SSH" class="full-width">
+                <span>SSH client settings (optional, e.g. a custom port)</span>
+                <textarea id="repository-go-private-ssh-config" rows="3" autocomplete="off" spellcheck="false" placeholder="Host git.example.com&#10;  Port 2222"></textarea>
+              </label>
+              <label data-go-auth="SSH" class="full-width">
+                <span>Trusted SSH host keys (required unless host key checking is disabled)</span>
+                <textarea id="repository-go-private-known-hosts" rows="3" autocomplete="off" spellcheck="false" placeholder="[git.example.com]:2222 ssh-ed25519 AAAA..."></textarea>
+              </label>
+              <label data-go-auth="SSH" class="checkbox-field full-width">
+                <input id="repository-go-private-insecure" type="checkbox">
+                <span>Disable SSH host key checking (insecure)</span>
+              </label>
+              <label data-go-auth="SSH" class="full-width">
+                <span>Git settings (optional, e.g. URL rewrites to SSH)</span>
+                <textarea id="repository-go-private-git-config" rows="4" autocomplete="off" spellcheck="false" placeholder="[url &quot;git@git.example.com:&quot;]&#10;  insteadOf = https://git.example.com/"></textarea>
+              </label>
+              <label data-go-auth="HTTPS">
+                <span>HTTPS username (optional, default oauth2)</span>
+                <input id="repository-go-private-https-username" type="text" autocomplete="off" spellcheck="false">
+              </label>
+              <label data-go-auth="HTTPS">
+                <span>HTTPS access token <span class="muted" id="repository-go-private-token-state"></span></span>
+                <input id="repository-go-private-https-token" type="password" autocomplete="new-password" placeholder="Leave empty to keep the stored token">
+              </label>
+              <label class="full-width">
+                <span>Test module path</span>
+                <input id="repository-go-private-test-module" type="text" autocomplete="off" spellcheck="false" placeholder="git.example.com/group/project">
+              </label>
+              <div class="full-width">
+                <button class="create-button secondary" id="repository-go-private-test" type="button">Test connection</button>
+                <span class="muted" id="repository-go-private-test-result"></span>
+              </div>
+            </fieldset>
             <fieldset class="form-grid" id="repository-group-fields" hidden>
               <legend>Group members</legend>
               <div class="full-width member-transfer" id="member-transfer">

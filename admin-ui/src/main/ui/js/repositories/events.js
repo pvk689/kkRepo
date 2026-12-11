@@ -19,6 +19,7 @@ import {
   showEditRepositoryForm,
 } from "./form.js";
 import { loadRepositories, renderRepositories } from "./list.js";
+import { bindGoPrivateEvents } from "./go-private.js";
 import { bindMemberTransferEvents } from "./members.js";
 import { bindRepositoryRecipeCombobox } from "./recipes.js";
 import {
@@ -91,6 +92,7 @@ export function bindRepositoriesEvents() {
   document.getElementById("repository-alpine-rotate-key").addEventListener("click", () => rotateAlpineSigningKey(false));
   document.getElementById("repository-alpine-generate-key").addEventListener("click", () => rotateAlpineSigningKey(true));
   document.getElementById("repository-alpine-download-key").addEventListener("click", downloadAlpinePublicKey);
+  bindGoPrivateEvents();
   bindRequiredFieldErrors(repositoryRequiredFields);
   bindMemberTransferEvents();
   bindSecurityTransfers();

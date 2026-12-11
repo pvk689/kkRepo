@@ -63,8 +63,13 @@ import org.springframework.stereotype.Service;
  */
 @Service
 public class GoProxyService {
+  private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(GoProxyService.class);
+
   @org.springframework.beans.factory.annotation.Autowired
   private com.github.klboke.kkrepo.server.proxy.ProgressiveProxyService streaming;
+
+  @org.springframework.beans.factory.annotation.Autowired(required = false)
+  private GoPrivateModuleService privateModules;
 
   private static final long[] BACKOFF_SECONDS = {30, 60, 120, 300, 600, 1800};
   private static final int MAX_METADATA_BYTES = 8 * 1024 * 1024;
@@ -175,9 +180,7 @@ public class GoProxyService {
   private MavenResponse serve(RepositoryRuntime runtime, GoPath path, boolean headOnly) {
     Optional<CachedAssetMetadata> cached = lookupCached(runtime, path.path());
     Instant now = clock.instant();
-    int ttl = path.metadata()
-        ? runtime.metadataMaxAgeMinutesOrDefault()
-        : runtime.contentMaxAgeMinutesOrDefault();
+    int ttl = ttlMinutes(runtime, path);
     if (cached.isPresent() && isFresh(cached.get(), ttl, now)) {
       return serveCached(cached.get(), headOnly, path);
     }
@@ -378,6 +381,29 @@ public class GoProxyService {
       Optional<CachedAssetMetadata> cached,
       boolean headOnly,
       Instant now) {
+    if (privateModules != null && privateModules.matches(runtime.id(), path)) {
+      int ttl = ttlMinutes(runtime, path);
+      java.util.function.BooleanSupplier fresh =
+          () -> lookupCached(runtime, path.path()).map(c -> isFresh(c, ttl, now)).orElse(false);
+      try {
+        if (path.hasComponent()) {
+          return privateModules.fetchVersion(runtime.id(), path, fresh,
+              files -> persistPrivateVersion(runtime, path, files, headOnly, now));
+        }
+        try (InputStream body = privateModules.fetch(runtime.id(), path, fresh)) {
+          negativeCache.invalidate(runtime, path.path());
+          return persistBody(runtime, path, body, null, null, headOnly, now);
+        }
+      } catch (GoPrivateModuleService.AlreadyCached e) {
+        return serveCached(lookupCached(runtime, path.path()).orElseThrow(), headOnly, path);
+      } catch (GoPrivateModuleService.NotFound e) {
+        negativeCache.rememberNotFound(runtime, path.path());
+        throw new MavenExceptions.MavenNotFoundException(path.path());
+      } catch (IOException e) {
+        return handleUpstreamFailure(runtime, path, cached, headOnly,
+            "Private module error: " + e.getMessage(), now);
+      }
+    }
     String url = buildRemoteUrl(runtime.proxyRemoteUrl(), path.path());
     String etag = null;
     Instant lastModified = null;
@@ -427,19 +453,57 @@ public class GoProxyService {
     }
   }
 
+  /** Stores the other files of the version too, so later requests skip another git fetch. */
+  private MavenResponse persistPrivateVersion(
+      RepositoryRuntime runtime,
+      GoPath path,
+      Map<GoAssetKind, java.nio.file.Path> files,
+      boolean headOnly,
+      Instant now) throws IOException {
+    String base = path.path().substring(0, path.path().lastIndexOf('.') + 1);
+    for (Map.Entry<GoAssetKind, java.nio.file.Path> e : files.entrySet()) {
+      if (e.getKey() == path.kind()) continue;
+      GoPath sibling = GoPath.parse(base + e.getKey().extension());
+      if (lookupCached(runtime, sibling.path()).isPresent()) continue;
+      try (InputStream in = java.nio.file.Files.newInputStream(e.getValue())) {
+        long blobStoreId = requireBlobStore(runtime);
+        writer.write(runtime, blobStorageRegistry.forBlobStoreId(blobStoreId), blobStoreId,
+            sibling, in, new HashMap<>(), false);
+        negativeCache.invalidate(runtime, sibling.path());
+      } catch (IOException | RuntimeException ex) {
+        log.warn("Could not cache {} of private Go module: {}", sibling.path(), ex.getMessage());
+      }
+    }
+    negativeCache.invalidate(runtime, path.path());
+    try (InputStream in = java.nio.file.Files.newInputStream(files.get(path.kind()))) {
+      return persistBody(runtime, path, in, null, null, headOnly, now);
+    }
+  }
+
   private MavenResponse persistAndServe(
       RepositoryRuntime runtime,
       GoPath path,
       HttpRemoteFetcher.Result result,
       boolean headOnly,
       Instant now) {
+    return persistBody(runtime, path, result.body(), result.etag(), result.lastModified(), headOnly, now);
+  }
+
+  private MavenResponse persistBody(
+      RepositoryRuntime runtime,
+      GoPath path,
+      InputStream body,
+      String remoteEtag,
+      Instant remoteLastModified,
+      boolean headOnly,
+      Instant now) {
     long blobStoreId = requireBlobStore(runtime);
     BlobStorage storage = blobStorageRegistry.forBlobStoreId(blobStoreId);
     Map<String, String> extras = new HashMap<>();
-    if (result.etag() != null) extras.put("remoteEtag", result.etag());
-    if (result.lastModified() != null) extras.put("remoteLastModified", result.lastModified().toString());
+    if (remoteEtag != null) extras.put("remoteEtag", remoteEtag);
+    if (remoteLastModified != null) extras.put("remoteLastModified", remoteLastModified.toString());
     GoAssetWriter.Stored stored = writer.write(
-        runtime, storage, blobStoreId, path, result.body(), extras, !headOnly);
+        runtime, storage, blobStoreId, path, body, extras, !headOnly);
     try {
       if (downloadPolicy != null) {
         downloadPolicy.beforeReadFromRepository(
@@ -508,6 +572,17 @@ public class GoProxyService {
     proxyStateDao.recordFailure(runtime.id(), block, error, now);
     if (cached.isPresent()) return serveCached(cached.get(), headOnly, path);
     throw new MavenExceptions.BadUpstreamException(error);
+  }
+
+  /**
+   * A module version (.info/.mod/.zip) never changes once published (go.sum pins it), so it follows
+   * the content max age; only @v/list and @latest, which change when a new version is tagged, follow
+   * the metadata max age. A private version is never refetched: that would be a full git fetch.
+   */
+  private int ttlMinutes(RepositoryRuntime runtime, GoPath path) {
+    if (!path.hasComponent()) return runtime.metadataMaxAgeMinutesOrDefault();
+    if (privateModules != null && privateModules.matches(runtime.id(), path)) return -1;
+    return runtime.contentMaxAgeMinutesOrDefault();
   }
 
   private boolean isFresh(CachedAssetMetadata snapshot, int ttlMinutes, Instant now) {

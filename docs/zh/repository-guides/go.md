@@ -103,6 +103,52 @@ Proxy cache 与 negative-cache TTL 控制上游刷新，Go 客户端本地 modul
 排障时使用 `go env GOPROXY GONOPROXY GONOSUMDB GOPRIVATE` 检查实际配置。认证、授权、
 扫描或 write-policy 拒绝不会被转换为“未找到”后继续 group fallback。
 
+## 私有模块
+
+Go proxy 仓库可以服务位于私有 git 服务器的模块，客户端只需一个 `GOPROXY`，无需 `GOPRIVATE`、
+SSH 或 git 凭据。在管理控制台打开该 proxy 仓库，填写 **Private Go modules**（或
+`PUT /internal/repositories/{name}/go-private`）：
+
+- **Module patterns**：每行一个，例如 `git.example.com/*` 或 `github.com/acme/*`。
+- **Authentication**：二选一，**SSH key**（SSH 私钥）或 **HTTPS access token**（可选 **HTTPS username**，
+  默认 `oauth2`）。保存一种方式时会清除另一种方式已保存的凭据和设置。密钥和令牌都加密保存在数据库中；
+  更新时留空表示保留原值。令牌只发送给模块匹配规则中的主机（通过
+  `.netrc` 文件），用于 `go-get` 发现和通过 HTTPS 的 `git`。
+- **Trusted SSH host keys**（仅 SSH）：必填，用于校验主机密钥；仅在可信网络中才勾选
+  **Disable SSH host key checking**。
+- **SSH client settings / Git settings**（仅 SSH）：可选，例如自定义 SSH 端口或改写为 SSH 的 `insteadOf`。
+
+**Test connection** 使用表单中尚未保存的值列出某个模块路径的版本
+（`POST /internal/repositories/{name}/go-private/test`，请求体相同，另加 `module`）。错误信息会指出
+常见原因：SSH 密钥被拒绝、主机密钥不受信任、主机名无法解析、连接超时或被拒绝、HTTPS 凭据缺失或被拒绝。
+
+匹配的 module 通过 `go mod download` 拉取，之后与普通 module 一样被缓存；一次下载同时保存该版本的 `.info`、`.mod` 和 `.zip`，第二次请求直接从 blob store
+返回。不存在的模块或版本会记入 proxy 的负缓存。同一 module 版本在多个副本间同一时刻只拉取一次，
+等待过的副本会先重新检查缓存。配置项：
+
+| 属性 | 默认值 | 含义 |
+|---|---|---|
+| `kkrepo.go.private.max-concurrent` | `16` | 单节点同时进行的拉取数 |
+| `kkrepo.go.private.timeout-seconds` | `300` | 单次拉取的时间上限 |
+| `kkrepo.go.private.temp-dir` | `java.io.tmpdir` | 拉取使用的工作目录 |
+| `kkrepo.go.private.min-free-bytes` | `1073741824` | 拉取前工作目录至少需要的可用空间 |
+| `kkrepo.go.private.max-module-bytes` | `524288000` | 接受的模块 zip 最大大小 |
+
+每次拉取都会记录日志（`Private Go module fetch: repository=... path=... kind=... outcome=...
+durationMs=...`），并由指标 `kkrepo_go_private_fetch` 计时，标签为 `kind` 和 `outcome`
+（`ok`、`cached`、`not_found`、`error`）。
+
+镜像需要 `go`、`git`，使用 SSH 密钥时还需要 `ssh`；官方 Dockerfile 已安装。缺少时该功能保持关闭
+（表单会提示），Go proxy 照常工作。
+
+访问控制：
+
+- 读取权限沿用仓库的常规 privilege。能读取该仓库的人可以下载已保存凭据能访问的所有模块，与其本人在
+  git 服务器上的权限无关。请把私有模块放在单独的 proxy 仓库，只把读取 privilege 授予需要的角色，
+  或为该仓库关闭匿名访问。
+- Go 客户端不会通过明文 HTTP 发送凭据，因此需要登录的仓库必须通过 HTTPS 提供，否则请限制在可信网络。
+- 客户端需要把私有主机加入 `GONOSUMDB`，因为这些 module 的校验和不在公共 sum database 中。
+
 ## 相关文档
 
 - [Go 客户端配置示例](../client-recipes.md#go)

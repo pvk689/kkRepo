@@ -27,6 +27,7 @@ import {
   repositoryRecipes,
   syncRepositoryRecipeCombobox,
 } from "./recipes.js";
+import { loadGoPrivate, refreshGoPrivateControls, saveGoPrivate } from "./go-private.js";
 import { loadAlpineStatus, loadAptStatus, refreshAlpineControls, refreshAptControls } from "./signing.js";
 import { persistRepository, removeRepository } from "./api.js";
 import { blobStores } from "../storage/blob-stores.js";
@@ -166,6 +167,7 @@ function refreshRepositoryRecipeControls() {
   refreshDockerConnectorControls();
   refreshAptControls();
   refreshAlpineControls();
+  refreshGoPrivateControls();
   document.getElementById("repository-blobstore").closest("label").hidden = false;
   refreshRepositoryBlobStoreLock();
   document.querySelectorAll("#repository-hosted-fields .maven-only").forEach((el) => {
@@ -552,6 +554,7 @@ function showEditRepositoryForm(name) {
   if (repo.format === "conan") loadConanStatus(repo.name);
   if (repo.format === "apt") loadAptStatus(repo.name);
   if (repo.format === "alpine") loadAlpineStatus(repo.name);
+  if (repo.format === "go" && repo.type === "PROXY") loadGoPrivate(repo.name);
   clearRequiredFieldErrors(repositoryRequiredFields);
   openFormModal("repository-form", "repository-online");
 }
@@ -589,6 +592,7 @@ async function saveRepository() {
   showToast(creating ? "Creating repository..." : "Saving repository...");
   try {
     await persistRepository(creating ? null : editingRepositoryName, payload);
+    if (!creating) await saveGoPrivate();
     await loadRepositories();
     hideRepositoryForm();
     showToast(creating ? "Repository created." : "Repository updated.", "ok");

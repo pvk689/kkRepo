@@ -112,6 +112,60 @@ a separate layer. Use `go env GOPROXY GONOPROXY GONOSUMDB GOPRIVATE` when troubl
 authentication, authorization, scanning, or write-policy denial is not converted into “not found”
 group fallthrough.
 
+## Private Modules
+
+A Go proxy repository can serve modules that live in private git hosts, so clients keep one
+`GOPROXY` and need no `GOPRIVATE`, SSH or git credentials. In the admin console open the proxy
+repository and fill **Private Go modules** (or `PUT /internal/repositories/{name}/go-private`):
+
+- **Module patterns**: one per line, for example `git.example.com/*` or `github.com/acme/*`.
+- **Authentication**: either **SSH key** (an SSH private key) or **HTTPS access token** (with an
+  optional **HTTPS username**, default `oauth2`). Saving one method drops the stored credentials and
+  settings of the other. Keys and tokens are stored encrypted in the database; leave the field empty
+  on update to keep the stored value. The token is sent only to the hosts of the module
+  patterns (through a `.netrc` file), for `go-get` discovery and `git` over HTTPS.
+- **Trusted SSH host keys** (SSH only): required, so the host key is verified. Tick
+  **Disable SSH host key checking** only on a trusted network.
+- **SSH client settings / Git settings** (SSH only): optional, for example a custom SSH port or `insteadOf`
+  rewrites to SSH.
+
+**Test connection** lists the versions of a module path with the values in the form, before they
+are saved (`POST /internal/repositories/{name}/go-private/test` with the same body plus `module`).
+Errors name the usual causes: SSH key rejected, host key not trusted, host not resolved, connection
+timed out or refused, HTTPS credentials missing or rejected.
+
+Matching modules are fetched with `go mod download` and then cached like any other module; one download stores the `.info`, `.mod` and `.zip` of that
+version together, so the
+second request is served from the blob store. A module or version that does not exist is remembered
+by the proxy's negative cache. One fetch per module version runs at a time across replicas, and a
+replica that waited re-checks the cache before fetching again. Settings:
+
+| Property | Default | Meaning |
+|---|---|---|
+| `kkrepo.go.private.max-concurrent` | `16` | fetches running at once on a node |
+| `kkrepo.go.private.timeout-seconds` | `300` | time limit of one fetch |
+| `kkrepo.go.private.temp-dir` | `java.io.tmpdir` | work directory of the fetches |
+| `kkrepo.go.private.min-free-bytes` | `1073741824` | free space the work directory must have before a fetch |
+| `kkrepo.go.private.max-module-bytes` | `524288000` | largest module zip accepted |
+
+Each fetch is logged (`Private Go module fetch: repository=... path=... kind=... outcome=...
+durationMs=...`) and timed by the metric `kkrepo_go_private_fetch` with tags `kind` and `outcome`
+(`ok`, `cached`, `not_found`, `error`).
+
+The image needs `go` and `git`, plus `ssh` for SSH keys; the official Dockerfile installs them.
+Without them the feature stays off (the form says so) and the Go proxy works as before.
+
+Access:
+
+- Read access follows the repository's normal privileges. Anyone who can read the repository can
+  download every module the stored credentials can reach, whatever their own rights on the git
+  host. Keep private modules in a separate proxy repository and grant its read privilege only to
+  the roles that need it, or turn anonymous access off for it.
+- Go clients refuse to send credentials over plain HTTP, so a repository that requires login must
+  be served over HTTPS. Otherwise restrict it to a trusted network.
+- Clients must list the private hosts in `GONOSUMDB`, because their checksums are not in the public
+  sum database.
+
 ## Related Documentation
 
 - [Go client recipe](../client-recipes.md#go)
